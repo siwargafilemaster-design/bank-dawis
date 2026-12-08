@@ -1,12 +1,14 @@
 'use client'
 
-import { useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import Image from 'next/image'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { emailDariHp, normalWa } from '@/lib/nomor'
 import { IDENTITAS } from '@/lib/identitas'
+import { passkeyDidukung, masukDenganPasskey } from '@/lib/passkey'
 import { KotakPin } from '@/components/kotak-pin'
+import { Ikon } from '@/components/ikon'
 
 type TahapIntro = 'tunggu' | 'aktif' | 'selesai'
 const LAMA_INTRO = 3700 // ms, sedikit lebih lama dari animasi terakhir selesai
@@ -17,6 +19,7 @@ export default function LoginPage() {
   const [pin, setPin] = useState('')
   const [galat, setGalat] = useState('')
   const [sibuk, setSibuk] = useState(false)
+  const [bisaSidik, setBisaSidik] = useState(false)
 
   // ---------- INTRO ----------
   const bankRef = useRef<HTMLDivElement>(null)
@@ -60,7 +63,12 @@ export default function LoginPage() {
     setTimeout(() => setIntro('selesai'), LAMA_INTRO)
   }, [])
 
-  // ---------- LOGIN (sama dengan Tahap 5) ----------
+  // ---------- SIDIK JARI: tampilkan tombol hanya kalau HP mendukung ----------
+  useEffect(() => {
+    passkeyDidukung().then(setBisaSidik)
+  }, [])
+
+  // ---------- LOGIN PIN ----------
   async function masuk(e: FormEvent) {
     e.preventDefault()
     setGalat('')
@@ -91,6 +99,19 @@ export default function LoginPage() {
       return
     }
     router.replace('/')
+  }
+
+  // ---------- LOGIN SIDIK JARI ----------
+  async function masukSidik() {
+    setGalat('')
+    setSibuk(true)
+    try {
+      await masukDenganPasskey()
+      router.replace('/')
+    } catch (err) {
+      setGalat((err as Error).message)
+      setSibuk(false)
+    }
   }
 
   const gaya = {
@@ -181,6 +202,19 @@ export default function LoginPage() {
           >
             {sibuk ? 'Memeriksa…' : 'Masuk'}
           </button>
+
+          {bisaSidik && (
+            <button
+              className="tombol garis intro-naik"
+              type="button"
+              onClick={masukSidik}
+              disabled={sibuk}
+              style={{ marginTop: 12, animationDelay: '3.2s' }}
+            >
+              <Ikon nama="sidikJari" ukuran={20} />
+              Masuk dengan sidik jari
+            </button>
+          )}
         </form>
       </div>
     </main>

@@ -1,5 +1,10 @@
 import { supabase } from './supabase'
-import { awalHariIniISO, hariIniWIB, JENIS_MASUK, awalPeriodeISO, geserPeriode, awalTahunISO } from './format'
+import {
+  awalHariIniISO, hariIniWIB, JENIS_MASUK,
+  awalPeriodeISO, geserPeriode, awalTahunISO,
+} from './format'
+
+// ===================== TIPE =====================
 
 export type Warga = {
   id: string
@@ -35,8 +40,15 @@ export type Mutasi = {
   dibuat: string
 }
 
+export type StatusAkun = {
+  ada: boolean
+  wajibGantiPin: boolean
+  nomorLogin: string | null // nomor yang BENAR-BENAR dipakai login (62…)
+}
+
 const KOLOM_REK =
   'id, no_rekening, saldo, status, dibuka_pada, dibuka_kembali_pada, warga_id, warga(no_rumah, nama_kk, tgl_keluar, no_wa)'
+
 const KOLOM_MUTASI =
   'id, jenis, nominal, saldo_setelah, catatan, teller_nama, koreksi_dari, dibuat'
 
@@ -44,7 +56,7 @@ export function sudahKeluar(w: { tgl_keluar: string | null } | null): boolean {
   return !!w?.tgl_keluar && w.tgl_keluar <= hariIniWIB()
 }
 
-// ===================== BACA =====================
+// ===================== BACA: TELLER / PENGAWAS =====================
 
 export async function daftarRekening(): Promise<Rekening[]> {
   const { data, error } = await supabase
@@ -110,15 +122,109 @@ export async function wargaTanpaRekening(): Promise<Warga[]> {
   )
 }
 
-export async function statusAkun(
-  wargaId: string
-): Promise<{ ada: boolean; wajibGantiPin: boolean }> {
+export async function statusAkun(wargaId: string): Promise<StatusAkun> {
   const { data, error } = await supabase.rpc('bank_akun_warga', {
     p_warga_id: wargaId,
   })
   if (error) throw error
   const baris = (data ?? [])[0]
-  return { ada: !!baris, wajibGantiPin: !!baris?.wajib_ganti_pin }
+  return {
+    ada: !!baris,
+    wajibGantiPin: !!baris?.wajib_ganti_pin,
+    nomorLogin: baris?.nomor_login ?? null,
+  }
+}
+
+export type MutasiLengkap = Mutasi & {
+  rekening: { no_rekening: string; warga: { nama_kk: string } | null } | null
+}
+
+export async function mutasiSemua(hanyaKoreksi: boolean, batas = 50): Promise<MutasiLengkap[]> {
+  let q = supabase
+    .from('mutasi')
+    .select(`${KOLOM_MUTASI}, rekening(no_rekening, warga(nama_kk))`)
+  if (hanyaKoreksi) q = q.in('jenis', ['koreksi_masuk', 'koreksi_keluar'])
+  const { data, error } = await q.order('id', { ascending: false }).limit(batas)
+  if (error) throw error
+  return (data ?? []) as unknown as MutasiLengkap[]
+}
+
+// ===================== BACA: NASABAH =====================
+
+export type RekeningSaya = {
+  id: string
+  no_rekening: string
+  saldo: number
+  status: 'aktif' | 'ditutup'
+  dibuka_pada: string
+}
+
+// Nasabah tidak boleh membaca tabel warga, jadi tanpa embed warga
+export async function rekeningSaya(wargaId: string): Promise<RekeningSaya | null> {
+  const { data, error } = await supabase
+    .from('rekening')
+    .select('id, no_rekening, saldo, status, dibuka_pada')
+    .eq('warga_id', wargaId)
+    .maybeSingle()
+  if (error) throw error
+  return data as RekeningSaya | null
+}
+
+// Mutasi satu bulan, urut LAMA → BARU
+export async function mutasiBulan(rekeningId: string, periode: string): Promise<Mutasi[]> {
+  const { data, error } = await supabase
+    .from('mutasi')
+    .select(KOLOM_MUTASI)
+    .eq('rekening_id', rekeningId)
+    .gte('dibuat', awalPeriodeISO(periode))
+    .lt('dibuat', awalPeriodeISO(geserPeriode(periode, 1)))
+    .order('id', { ascending: true })
+  if (error) throw error
+  return (data ?? []) as Mutasi[]
+}
+
+// Mutasi satu tahun, urut LAMA → BARU
+export async function mutasiTahun(rekeningId: string, tahun: number): Promise<Mutasi[]> {
+  const { data, error } = await supabase
+    .from('mutasi')
+    .select(KOLOM_MUTASI)
+    .eq('rekening_id', rekeningId)
+    .gte('dibuat', awalTahunISO(tahun))
+    .lt('dibuat', awalTahunISO(tahun + 1))
+    .order('id', { ascending: true })
+  if (error) throw error
+  return (data ?? []) as Mutasi[]
+}
+
+// Saldo tepat sebelum waktu tertentu
+export async function saldoSebelum(rekeningId: string, iso: string): Promise<number> {
+  const { data, error } = await supabase
+    .from('mutasi')
+    .select('saldo_setelah')
+    .eq('rekening_id', rekeningId)
+    .lt('dibuat', iso)
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+  if (error) throw error
+  return data?.saldo_setelah ?? 0
+}
+
+// Semua id mutasi yang pernah dikoreksi
+export async function idDikoreksi(rekeningId: string): Promise<Set<number>> {
+  const { data, error } = await supabase
+    .from('mutasi')
+    .select('koreksi_dari')
+    .eq('rekening_id', rekeningId)
+    .not('koreksi_dari', 'is', null)
+  if (error) throw error
+  return new Set((data ?? []).map((x) => x.koreksi_dari as number))
+}
+
+export async function kontakTeller(): Promise<{ nama: string; no_wa: string } | null> {
+  const { data, error } = await supabase.rpc('bank_kontak_teller')
+  if (error) throw error
+  return (data ?? [])[0] ?? null
 }
 
 // ===================== TULIS (lewat fungsi database) =====================
@@ -129,6 +235,13 @@ export async function bukaRekening(wargaId: string): Promise<string> {
   })
   if (error) throw new Error(error.message)
   return (data as { id: string }).id
+}
+
+export async function bukaKembali(rekeningId: string): Promise<void> {
+  const { error } = await supabase.rpc('bank_buka_kembali', {
+    p_rekening_id: rekeningId,
+  })
+  if (error) throw new Error(error.message)
 }
 
 export async function simpanTransaksi(p: {
@@ -163,6 +276,39 @@ export async function tutupRekening(rekeningId: string, catatan: string): Promis
     p_catatan: catatan.trim() || null,
   })
   if (error) throw new Error(error.message)
+}
+
+// ===================== TUTUP KAS =====================
+
+export type TutupKas = {
+  id: number
+  dibuat: string
+  teller_nama: string | null
+  saldo_sistem: number
+  uang_fisik: number
+  selisih: number
+  masuk_hari_ini: number
+  keluar_hari_ini: number
+  catatan: string | null
+}
+
+export async function riwayatTutupKas(batas = 10): Promise<TutupKas[]> {
+  const { data, error } = await supabase
+    .from('tutup_kas')
+    .select('id, dibuat, teller_nama, saldo_sistem, uang_fisik, selisih, masuk_hari_ini, keluar_hari_ini, catatan')
+    .order('id', { ascending: false })
+    .limit(batas)
+  if (error) throw error
+  return (data ?? []) as TutupKas[]
+}
+
+export async function tutupKasHarian(uangFisik: number, catatan: string): Promise<TutupKas> {
+  const { data, error } = await supabase.rpc('bank_tutup_kas', {
+    p_uang_fisik: uangFisik,
+    p_catatan: catatan.trim() || null,
+  })
+  if (error) throw new Error(error.message)
+  return data as TutupKas
 }
 
 // ===================== AKUN (lewat server /api/akun) =====================
@@ -200,136 +346,4 @@ export async function gantiPin(pinBaru: string): Promise<void> {
   }
   const { error: e2 } = await supabase.rpc('selesai_ganti_pin')
   if (e2) throw new Error(e2.message)
-}
-
-// ===================== Tahap 4: nasabah & buka kembali =====================
-
-export type RekeningSaya = {
-  id: string
-  no_rekening: string
-  saldo: number
-  status: 'aktif' | 'ditutup'
-  dibuka_pada: string
-}
-
-// Nasabah tidak boleh membaca tabel warga, jadi rekening diambil tanpa embed warga
-export async function rekeningSaya(wargaId: string): Promise<RekeningSaya | null> {
-  const { data, error } = await supabase
-    .from('rekening')
-    .select('id, no_rekening, saldo, status, dibuka_pada')
-    .eq('warga_id', wargaId)
-    .maybeSingle()
-  if (error) throw error
-  return data as RekeningSaya | null
-}
-
-// Mutasi satu bulan, urut LAMA → BARU
-export async function mutasiBulan(rekeningId: string, periode: string): Promise<Mutasi[]> {
-  const { data, error } = await supabase
-    .from('mutasi')
-    .select(KOLOM_MUTASI)
-    .eq('rekening_id', rekeningId)
-    .gte('dibuat', awalPeriodeISO(periode))
-    .lt('dibuat', awalPeriodeISO(geserPeriode(periode, 1)))
-    .order('id', { ascending: true })
-  if (error) throw error
-  return (data ?? []) as Mutasi[]
-}
-
-// Saldo tepat sebelum waktu tertentu = saldo_setelah mutasi terakhir sebelumnya
-export async function saldoSebelum(rekeningId: string, iso: string): Promise<number> {
-  const { data, error } = await supabase
-    .from('mutasi')
-    .select('saldo_setelah')
-    .eq('rekening_id', rekeningId)
-    .lt('dibuat', iso)
-    .order('id', { ascending: false })
-    .limit(1)
-    .maybeSingle()
-  if (error) throw error
-  return data?.saldo_setelah ?? 0
-}
-
-// Semua id mutasi yang pernah dikoreksi (bisa dikoreksi di bulan lain)
-export async function idDikoreksi(rekeningId: string): Promise<Set<number>> {
-  const { data, error } = await supabase
-    .from('mutasi')
-    .select('koreksi_dari')
-    .eq('rekening_id', rekeningId)
-    .not('koreksi_dari', 'is', null)
-  if (error) throw error
-  return new Set((data ?? []).map((x) => x.koreksi_dari as number))
-}
-
-export async function kontakTeller(): Promise<{ nama: string; no_wa: string } | null> {
-  const { data, error } = await supabase.rpc('bank_kontak_teller')
-  if (error) throw error
-  return (data ?? [])[0] ?? null
-}
-
-export async function bukaKembali(rekeningId: string): Promise<void> {
-  const { error } = await supabase.rpc('bank_buka_kembali', {
-    p_rekening_id: rekeningId,
-  })
-  if (error) throw new Error(error.message)
-}
-
-// ===================== Tahap 5: tahunan, pengawas, tutup kas =====================
-
-// Mutasi satu tahun, urut LAMA → BARU
-export async function mutasiTahun(rekeningId: string, tahun: number): Promise<Mutasi[]> {
-  const { data, error } = await supabase
-    .from('mutasi')
-    .select(KOLOM_MUTASI)
-    .eq('rekening_id', rekeningId)
-    .gte('dibuat', awalTahunISO(tahun))
-    .lt('dibuat', awalTahunISO(tahun + 1))
-    .order('id', { ascending: true })
-  if (error) throw error
-  return (data ?? []) as Mutasi[]
-}
-
-export type MutasiLengkap = Mutasi & {
-  rekening: { no_rekening: string; warga: { nama_kk: string } | null } | null
-}
-
-export async function mutasiSemua(hanyaKoreksi: boolean, batas = 50): Promise<MutasiLengkap[]> {
-  let q = supabase
-    .from('mutasi')
-    .select(`${KOLOM_MUTASI}, rekening(no_rekening, warga(nama_kk))`)
-  if (hanyaKoreksi) q = q.in('jenis', ['koreksi_masuk', 'koreksi_keluar'])
-  const { data, error } = await q.order('id', { ascending: false }).limit(batas)
-  if (error) throw error
-  return (data ?? []) as unknown as MutasiLengkap[]
-}
-
-export type TutupKas = {
-  id: number
-  dibuat: string
-  teller_nama: string | null
-  saldo_sistem: number
-  uang_fisik: number
-  selisih: number
-  masuk_hari_ini: number
-  keluar_hari_ini: number
-  catatan: string | null
-}
-
-export async function riwayatTutupKas(batas = 10): Promise<TutupKas[]> {
-  const { data, error } = await supabase
-    .from('tutup_kas')
-    .select('id, dibuat, teller_nama, saldo_sistem, uang_fisik, selisih, masuk_hari_ini, keluar_hari_ini, catatan')
-    .order('id', { ascending: false })
-    .limit(batas)
-  if (error) throw error
-  return (data ?? []) as TutupKas[]
-}
-
-export async function tutupKasHarian(uangFisik: number, catatan: string): Promise<TutupKas> {
-  const { data, error } = await supabase.rpc('bank_tutup_kas', {
-    p_uang_fisik: uangFisik,
-    p_catatan: catatan.trim() || null,
-  })
-  if (error) throw new Error(error.message)
-  return data as TutupKas
 }

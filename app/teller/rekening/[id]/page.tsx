@@ -7,15 +7,15 @@ import { usePengguna } from '@/lib/sesi'
 import {
   ambilRekening, ambilMutasi, sudahKeluar, statusAkun,
   kelolaAkun, koreksiMutasi, tutupRekening, bukaKembali,
-  type Rekening, type Mutasi,
+  type Rekening, type Mutasi, type StatusAkun,
 } from '@/lib/bank'
 import { rupiah, tanggalJam, hpTampil, pinLemah, LABEL_JENIS, JENIS_MASUK } from '@/lib/format'
+import { normalWa } from '@/lib/nomor'
 import { Ikon } from '@/components/ikon'
 import { Lembar } from '@/components/lembar'
 import { Memuat } from '@/components/memuat'
 import { KotakPin } from '@/components/kotak-pin'
 
-type Akun = { ada: boolean; wajibGantiPin: boolean }
 type LembarAktif =
   | null
   | { jenis: 'akun'; aksi: 'buat' | 'reset' }
@@ -28,7 +28,7 @@ export default function DetailRekening() {
   const { pengguna, galat } = usePengguna('teller')
   const [rek, setRek] = useState<Rekening | null>(null)
   const [mutasi, setMutasi] = useState<Mutasi[]>([])
-  const [akun, setAkun] = useState<Akun | null>(null)
+  const [akun, setAkun] = useState<StatusAkun | null>(null)
   const [pesan, setPesan] = useState('Memuat…')
   const [lembar, setLembar] = useState<LembarAktif>(null)
   const [info, setInfo] = useState('')
@@ -62,7 +62,7 @@ export default function DetailRekening() {
 
   if (galat) return <main className="layar"><div className="kartu" style={{ marginTop: 40 }}>{galat}</div></main>
 
-    if (!rek) {
+  if (!rek) {
     if (pesan === 'Memuat…') return <Memuat />
     return (
       <main className="layar">
@@ -81,6 +81,8 @@ export default function DetailRekening() {
   const aktif = rek.status === 'aktif'
   const keluarDawis = sudahKeluar(rek.warga)
   const milikSendiri = rek.warga_id === pengguna?.warga_id
+  const nomorWa = rek.warga ? normalWa(rek.warga.no_wa) : ''
+  const nomorBeda = !!(akun?.ada && akun.nomorLogin && nomorWa && akun.nomorLogin !== nomorWa)
 
   return (
     <main className="layar">
@@ -111,6 +113,16 @@ export default function DetailRekening() {
         <div className="spanduk bahaya">
           <Ikon nama="info" ukuran={18} />
           Anggota ini sudah keluar dari Dawis. Segera lakukan penutupan rekening.
+        </div>
+      )}
+
+      {nomorBeda && (
+        <div className="spanduk">
+          <Ikon nama="info" ukuran={18} />
+          <span>
+            Nomor login ({hpTampil(akun?.nomorLogin ?? '')}) berbeda dengan nomor WA di data warga ({hpTampil(nomorWa)}).
+            Kemungkinan nomor WA itu sudah dipakai akun lain. Cek data warga di aplikasi Bendahara.
+          </span>
         </div>
       )}
 
@@ -154,7 +166,7 @@ export default function DetailRekening() {
                 ? 'Tabungan tetap jalan lewat teller'
                 : akun.wajibGantiPin
                   ? 'Menunggu nasabah mengganti PIN'
-                  : `Login dengan ${hpTampil(rek.warga?.no_wa ?? '')}`}
+                  : `Login dengan ${hpTampil(akun.nomorLogin ?? '')}`}
             </span>
           </span>
           {!milikSendiri && (
@@ -226,7 +238,13 @@ export default function DetailRekening() {
 
       {/* ---------- LEMBAR-LEMBAR ---------- */}
       {lembar?.jenis === 'akun' && (
-        <LembarAkun aksi={lembar.aksi} rek={rek} tutup={() => setLembar(null)} selesai={selesai} />
+        <LembarAkun
+          aksi={lembar.aksi}
+          rek={rek}
+          nomorLogin={lembar.aksi === 'reset' ? (akun?.nomorLogin ?? nomorWa) : nomorWa}
+          tutup={() => setLembar(null)}
+          selesai={selesai}
+        />
       )}
       {lembar?.jenis === 'koreksi' && (
         <LembarKoreksi m={lembar.m} saldo={rek.saldo} tutup={() => setLembar(null)} selesai={selesai} />
@@ -245,10 +263,11 @@ export default function DetailRekening() {
 // LEMBAR: AKTIFKAN AKSES / RESET PIN
 // =====================================================================
 function LembarAkun({
-  aksi, rek, tutup, selesai,
+  aksi, rek, nomorLogin, tutup, selesai,
 }: {
   aksi: 'buat' | 'reset'
   rek: Rekening
+  nomorLogin: string
   tutup: () => void
   selesai: (teks: string) => void
 }) {
@@ -268,7 +287,7 @@ function LembarAkun({
       selesai(
         buat
           ? `Akses aplikasi aktif. Sampaikan PIN awal ${pin} ke nasabah.`
-          : `PIN direset. Sampaikan PIN sementara ${pin} ke nasabah.`
+          : `PIN direset & login sidik jari dihapus. Sampaikan PIN sementara ${pin} ke nasabah.`
       )
     } catch (e) {
       setGalat((e as Error).message)
@@ -279,16 +298,17 @@ function LembarAkun({
   return (
     <Lembar judul={buat ? 'Aktifkan akses aplikasi' : 'Reset PIN'} tutup={tutup}>
       <p style={{ fontSize: 14, lineHeight: 1.6 }}>
-        <b>{rek.warga?.nama_kk}</b> akan login dengan nomor{' '}
-        <b>{hpTampil(rek.warga?.no_wa ?? '')}</b>.
+        <b>{rek.warga?.nama_kk}</b> {buat ? 'akan login' : 'login'} dengan nomor{' '}
+        <b>{hpTampil(nomorLogin)}</b>.
       </p>
 
       <label className="label" htmlFor="pin-awal">
         {buat ? 'PIN awal' : 'PIN sementara'} (6 angka)
       </label>
-       <KotakPin id="pin-awal" value={pin} onChange={setPin} label="PIN 6 angka" tampak />
+      <KotakPin id="pin-awal" value={pin} onChange={setPin} label="PIN 6 angka" tampak />
       <p className="redup kecil" style={{ marginTop: 8, lineHeight: 1.5 }}>
         PIN ini terlihat oleh teller, jadi nasabah <b>wajib</b> menggantinya saat login berikutnya.
+        {!buat && ' Semua login sidik jari milik nasabah ini juga akan dihapus.'}
       </p>
 
       {galat && <p className="galat">{galat}</p>}
@@ -437,7 +457,7 @@ function LembarTutup({
 }
 
 // =====================================================================
-// LEMBAR: BUKA KEMBALI (baru di Tahap 4)
+// LEMBAR: BUKA KEMBALI
 // =====================================================================
 function LembarBukaKembali({
   rek, tutup, selesai,

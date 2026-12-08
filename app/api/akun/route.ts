@@ -1,18 +1,47 @@
 import { createClient } from '@supabase/supabase-js'
 import { emailDariHp } from '@/lib/nomor'
 
-// Klien admin dibuat DI DALAM fungsi, bukan di luar,
-// supaya `npm run build` tidak gagal saat secret key belum ada.
+// Klien admin dibuat DI DALAM fungsi, supaya `npm run build`
+// tidak gagal saat secret key belum ada.
 function buatAdmin() {
   return createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SECRET_KEY!,
-    { auth: { persistSession: false, autoRefreshToken: false } }
+    {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        experimental: { passkey: true },
+      },
+    }
   )
 }
 
 function gagal(pesan: string, status = 400) {
   return Response.json({ galat: pesan }, { status })
+}
+
+// Hapus SEMUA passkey milik satu akun
+async function hapusSemuaPasskey(
+  admin: ReturnType<typeof buatAdmin>,
+  userId: string
+): Promise<string | null> {
+  try {
+    const { data, error } = await admin.auth.admin.passkey.listPasskeys({ userId })
+    if (error) return error.message
+    const isi = data as unknown
+    const daftar = (Array.isArray(isi)
+      ? isi
+      : ((isi as { passkeys?: unknown[] } | null)?.passkeys ?? [])) as { id: string }[]
+
+    for (const p of daftar) {
+      const { error: eh } = await admin.auth.admin.passkey.deletePasskey({ userId, passkeyId: p.id })
+      if (eh) return eh.message
+    }
+    return null
+  } catch (e) {
+    return (e as Error).message
+  }
 }
 
 export async function POST(req: Request) {
@@ -95,17 +124,22 @@ export async function POST(req: Request) {
       wajib_ganti_pin: true,
     })
     if (ep) {
-      // batalkan akun auth supaya tidak ada akun "yatim" tanpa peran
       await admin.auth.admin.deleteUser(baru.user.id)
       return gagal('Gagal mendaftarkan akun: ' + ep.message, 500)
     }
     return Response.json({ ok: true })
   }
 
-  // ===== 3b. RESET PIN =====
+  // ===== 3b. RESET PIN (+ hapus semua passkey) =====
   if (!akun) return gagal('Anggota ini belum punya akun')
   if (akun.peran.includes('teller')) {
     return gagal('PIN teller hanya bisa direset oleh pengelola aplikasi', 403)
+  }
+
+  // passkey DULU: kalau gagal, PIN jangan direset
+  const galatPasskey = await hapusSemuaPasskey(admin, akun.user_id)
+  if (galatPasskey) {
+    return gagal('Gagal menghapus login sidik jari, PIN belum direset. Coba lagi. (' + galatPasskey + ')', 500)
   }
 
   const { error: er } = await admin.auth.admin.updateUserById(akun.user_id, {
